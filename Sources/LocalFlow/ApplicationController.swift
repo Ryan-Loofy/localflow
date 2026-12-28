@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import AVFoundation
+import IOKit.hidsystem
 import ServiceManagement
 
 @MainActor
@@ -61,6 +62,10 @@ final class ApplicationController: NSObject {
         BundledServers.neededModels(settings, environment: environment).filter { !ModelStore.isInstalled($0) }
     }
 
+    var dictationKeyName: String {
+        HotkeyDefinition.displayName(settings.hotkey, capsLock: settings.mapCapsLock)
+    }
+
     var launchAtLoginEnabled: Bool {
         SMAppService.mainApp.status == .enabled
     }
@@ -78,7 +83,12 @@ final class ApplicationController: NSObject {
         hotkeyMonitor.isCapturing = { [weak self] in self?.coordinator.isCapturingAudio ?? false }
         hotkeyMonitor.onStopKey = { [weak self] in self?.coordinator.stopKeyPressed() }
         hotkeyMonitor.isBusy = { [weak self] in self?.coordinator.isBusy ?? false }
-        hotkeyMonitor.onEscape = { [weak self] in self?.coordinator.cancel() }
+        hotkeyMonitor.onCancel = { [weak self] in self?.coordinator.cancel() }
+        // A dictation already running keeps its key, so it can still be stopped.
+        hotkeyMonitor.isPaused = { [weak self] in
+            guard let self, !self.coordinator.isCapturingAudio else { return false }
+            return self.setupWindow?.isRecordingShortcut ?? false
+        }
         applyCapsLockMapping()
         applyHotkeyState()
         if BundledServers.isBundled && (!missingModels.isEmpty || !AXIsProcessTrusted()) {
@@ -91,10 +101,23 @@ final class ApplicationController: NSObject {
     }
 
     @objc func showSetup(_ sender: Any?) {
+        openSetupWindow(keyOnly: false)
+    }
+
+    @objc func showDictationKey(_ sender: Any?) {
+        openSetupWindow(keyOnly: true)
+    }
+
+    /// LocalFlow was opened again, or its Dock icon clicked. A window already open comes forward as it is.
+    func reopen() {
+        if let setupWindow, setupWindow.isVisible { setupWindow.bringToFront() } else { showSetup(nil) }
+    }
+
+    private func openSetupWindow(keyOnly: Bool) {
         if setupWindow == nil {
             setupWindow = SetupWindowController(owner: self, models: BundledServers.neededModels(settings, environment: environment))
         }
-        setupWindow?.show()
+        setupWindow?.show(keyOnly: keyOnly)
     }
 
     @objc func showDictionary(_ sender: Any?) {
@@ -131,14 +154,22 @@ final class ApplicationController: NSObject {
     }
 
     func setDictationKey(_ hotkey: HotkeySettings, mapCapsLock: Bool) {
+        // Undo only our own Caps Lock mapping, made here or by setup.sh --caps-lock: clearing one LocalFlow never
+        // made would wipe the user's.
+        let wasMapped = settings.mapCapsLock
+            || (settings.hotkey.key == "f13" && hotkey.key != "f13" && FileManager.default.fileExists(atPath: Self.capsLockAgent.path))
         settings.mapCapsLock = mapCapsLock
         settings.hotkey = hotkey
         saveSettings()
         coordinator.update(settings: settings)
-        applyCapsLockMapping(clearWhenOff: true)
+        applyCapsLockMapping(clearWhenOff: wasMapped)
         applyHotkeyState()
         menuBar.refresh()
     }
+
+    /// The login item setup.sh --caps-lock installs to map Caps Lock to F13.
+    private static let capsLockAgent = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/com.localflow.capslock-f13.plist")
 
     private func startServers() {
         let settings = settings
@@ -157,11 +188,30 @@ final class ApplicationController: NSObject {
         process.arguments = ["property", "--set", mapping]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        if settings.mapCapsLock {
+            // A moment later, so a Caps Lock press that picked this key in the setup window is over by then.
+            process.terminationHandler = { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Self.switchCapsLockOff() }
+            }
+        }
         do {
             try process.run()
         } catch {
             DebugLog.write("hidutil failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Once Caps Lock is the dictation key it cannot switch itself off any more: left on, it would keep every app in capitals.
+    private nonisolated static func switchCapsLockOff() {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        defer { IOObjectRelease(service) }
+        var connect: io_connect_t = 0
+        var result = IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect)
+        if result == KERN_SUCCESS {
+            result = IOHIDSetModifierLockState(connect, Int32(kIOHIDCapsLockState), false)
+            IOServiceClose(connect)
+        }
+        if result != KERN_SUCCESS { DebugLog.write("could not switch Caps Lock off: \(result)") }
     }
 
     @objc func toggleEnabled(_ sender: Any?) {

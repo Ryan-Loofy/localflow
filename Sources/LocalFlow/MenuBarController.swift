@@ -32,6 +32,7 @@ final class MenuBarController {
         menu.addItem(launch)
 
         menu.addItem(.separator())
+        menu.addItem(item("Dictation Key: \(owner.dictationKeyName)…", action: #selector(ApplicationController.showDictationKey(_:))))
         menu.addItem(item("Set Up LocalFlow...", action: #selector(ApplicationController.showSetup(_:))))
         menu.addItem(item("Dictionary…", action: #selector(ApplicationController.showDictionary(_:))))
         let correct = item("Correct Last Dictation…", action: #selector(ApplicationController.correctLastDictation(_:)))

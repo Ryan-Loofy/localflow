@@ -68,6 +68,7 @@ extension AppSettings {
 }
 
 struct HotkeySettings: Codable, Equatable {
+    /// Empty when the hotkey is modifiers only, such as ⌃⇧.
     var key = "fn"
     var modifiers: [String] = []
 }

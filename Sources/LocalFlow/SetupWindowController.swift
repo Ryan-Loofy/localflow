@@ -4,7 +4,7 @@ import AVFoundation
 import ServiceManagement
 
 /// First-run window: downloads the models, walks through the three permissions,
-/// and picks the dictation key. It can be reopened from the menu bar.
+/// and picks the dictation key. It can be reopened from the menu bar, whole or with only the key part.
 @MainActor
 final class SetupWindowController: NSObject, NSWindowDelegate {
     private unowned let owner: ApplicationController
@@ -16,6 +16,9 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
     private var micWasGranted = false
     private var axWasGranted = false
     private var permissionsKnown = false
+    /// Opened from the menu's Dictation Key item: the models, permissions and login checkbox are hidden.
+    private var keyOnly = false
+    private var setupOnlyViews: [NSView] = []
 
     private var bars: [String: NSProgressIndicator] = [:]
     private var modelLabels: [String: NSTextField] = [:]
@@ -23,18 +26,23 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
     private let downloadError = NSTextField(wrappingLabelWithString: "")
     private let micStatus = NSTextField(labelWithString: "")
     private let axStatus = NSTextField(labelWithString: "")
+    private let keyHeading = NSTextField(labelWithString: "")
     private let keyPopup = NSPopUpButton()
     private let keyNote = NSTextField(wrappingLabelWithString: "")
     private let recordButton = NSButton(title: "Record shortcut", target: nil, action: nil)
     private var recordMonitor: Any?
     private let axHint = NSTextField(wrappingLabelWithString: "")
     private let keyCap = NSTextField(labelWithString: "")
+    private let keyCapBox = NSView()
     private let readyLabel = NSTextField(wrappingLabelWithString: "")
     private let loginCheck = NSButton(checkboxWithTitle: "Open LocalFlow when I log in", target: nil, action: nil)
     private let doneButton = NSButton(title: "Done", target: nil, action: nil)
 
     var isDownloading: Bool { downloader != nil }
     var isVisible: Bool { window.isVisible }
+    /// True while a new shortcut is being recorded and this window has the keyboard, so the recorder gets the keys.
+    /// In another app or another LocalFlow window, typing and the dictation key work as usual.
+    var isRecordingShortcut: Bool { recordMonitor != nil && NSApp.isActive && window.isKeyWindow }
 
     init(owner: ApplicationController, models: [ModelFile]) {
         self.owner = owner
@@ -42,15 +50,30 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 600),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
-        window.title = "Set Up LocalFlow"
         window.isReleasedWhenClosed = false
         window.delegate = self
         build()
     }
 
-    func show() {
+    /// While a model or a permission is missing no key works yet, so `keyOnly` still shows the whole window.
+    func show(keyOnly wantsKeyOnly: Bool = false) {
+        let keyOnly = wantsKeyOnly && isReady
+        let layoutChanged = keyOnly != self.keyOnly || !hasBeenShown
+        self.keyOnly = keyOnly
+        window.title = keyOnly ? "Dictation Key" : "Set Up LocalFlow"
+        keyHeading.stringValue = keyOnly ? "Pick your dictation key" : "3. Pick your dictation key"
+        setupOnlyViews.forEach { $0.isHidden = keyOnly }
+        // The key may have changed since the window was built, in an edited settings file for one.
+        if recordMonitor == nil {
+            keyPopup.selectItem(at: savedKeyRow)
+            updateKeyNote()
+        }
         refresh()
-        if !hasBeenShown { window.center(); hasBeenShown = true }
+        if layoutChanged, let content = window.contentView {
+            window.setContentSize(NSSize(width: 520, height: content.fittingSize.height))
+            window.center()
+            hasBeenShown = true
+        }
         // A menu-bar app has no Dock icon, so a window behind System Settings is lost.
         // While this window is open, LocalFlow shows in the Dock and the app switcher.
         NSApp.setActivationPolicy(.regular)
@@ -61,6 +84,13 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Modifiers let go while another app was in front were never seen here.
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard recordMonitor != nil else { return }
+        gesture = ModifierGesture()
+        showKeyCap(recording: true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         pollTimer?.invalidate()
         pollTimer = nil
@@ -68,7 +98,7 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         owner.windowClosed(window)
     }
 
-    private func bringToFront() {
+    func bringToFront() {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
@@ -123,23 +153,31 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(axHint)
 
         stack.addArrangedSubview(spacer())
-        stack.addArrangedSubview(heading("3. Pick your dictation key"))
+        setupOnlyViews = stack.arrangedSubviews + [loginCheck]
+        keyHeading.font = .systemFont(ofSize: 14, weight: .semibold)
+        stack.addArrangedSubview(keyHeading)
         keyPopup.addItems(withTitles: ["Caps Lock", "fn (Globe)", "Custom shortcut"])
-        let current = owner.settings.hotkey
-        keyPopup.selectItem(at: current.key == "fn" ? 1 : (owner.settings.mapCapsLock && current.key == "f13" && current.modifiers.isEmpty) ? 0 : 2)
         keyPopup.target = self
         keyPopup.action = #selector(keyChanged)
         recordButton.target = self
         recordButton.action = #selector(recordShortcut)
         recordButton.bezelStyle = .rounded
         keyCap.font = .systemFont(ofSize: 14, weight: .semibold)
-        keyCap.alignment = .center
-        keyCap.wantsLayer = true
-        keyCap.layer?.cornerRadius = 6
-        keyCap.layer?.borderWidth = 1.5
-        keyCap.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        keyCap.heightAnchor.constraint(equalToConstant: 26).isActive = true
-        let keyRow = NSStackView(views: [keyPopup, keyCap, recordButton])
+        keyCap.translatesAutoresizingMaskIntoConstraints = false
+        keyCapBox.wantsLayer = true
+        keyCapBox.layer?.cornerRadius = 6
+        keyCapBox.layer?.borderWidth = 1.5
+        keyCapBox.addSubview(keyCap)
+        let keyCapWidth = keyCapBox.widthAnchor.constraint(equalToConstant: 124)
+        keyCapWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            keyCapWidth,
+            keyCapBox.widthAnchor.constraint(greaterThanOrEqualTo: keyCap.widthAnchor, constant: 20),
+            keyCapBox.heightAnchor.constraint(equalToConstant: 26),
+            keyCap.centerXAnchor.constraint(equalTo: keyCapBox.centerXAnchor),
+            keyCap.centerYAnchor.constraint(equalTo: keyCapBox.centerYAnchor),
+        ])
+        let keyRow = NSStackView(views: [keyPopup, keyCapBox, recordButton])
         keyRow.orientation = .horizontal
         keyRow.spacing = 8
         stack.addArrangedSubview(keyRow)
@@ -162,7 +200,6 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(doneButton)
 
         window.contentView = stack
-        updateKeyNote()
     }
 
     private func heading(_ text: String) -> NSTextField {
@@ -201,6 +238,12 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
     }
 
     // MARK: state
+
+    /// Everything but the key is done: the models are here and both permissions are on.
+    private var isReady: Bool {
+        models.allSatisfy(ModelStore.isInstalled) && AXIsProcessTrusted()
+            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
 
     private func refresh() {
         for model in models {
@@ -248,11 +291,12 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         readyLabel.textColor = ready ? .systemGreen : .systemOrange
     }
 
-    private func showKeyCap(recording: Bool) {
-        keyCap.stringValue = recording ? "Press keys…" : keyName
+    /// While recording, `held` is what is down right now, so a press shows the moment it is made.
+    private func showKeyCap(recording: Bool, held: String = "") {
+        keyCap.stringValue = !recording ? keyName : held.isEmpty ? "Press keys…" : held
         keyCap.textColor = recording ? .systemOrange : .labelColor
-        keyCap.layer?.borderColor = (recording ? NSColor.systemOrange : NSColor.separatorColor).cgColor
-        keyCap.layer?.backgroundColor = (recording ? NSColor.systemOrange.withAlphaComponent(0.08) : NSColor.controlBackgroundColor).cgColor
+        keyCapBox.layer?.borderColor = (recording ? NSColor.systemOrange : NSColor.separatorColor).cgColor
+        keyCapBox.layer?.backgroundColor = (recording ? NSColor.systemOrange.withAlphaComponent(0.08) : NSColor.controlBackgroundColor).cgColor
     }
 
     private func set(_ field: NSTextField, _ granted: Bool) {
@@ -260,12 +304,18 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         field.textColor = granted ? .systemGreen : .secondaryLabelColor
     }
 
-    private var keyName: String {
-        HotkeyDefinition.displayName(owner.settings.hotkey, capsLock: owner.settings.mapCapsLock)
+    private var keyName: String { owner.dictationKeyName }
+
+    /// The popup row of the saved key: Caps Lock, fn, or a custom shortcut.
+    private var savedKeyRow: Int {
+        let hotkey = owner.settings.hotkey
+        if hotkey.key == "fn" { return 1 }
+        return owner.settings.mapCapsLock && hotkey.key == "f13" && hotkey.modifiers.isEmpty ? 0 : 2
     }
 
     private func updateKeyNote() {
         recordButton.isHidden = keyPopup.indexOfSelectedItem != 2
+        keyNote.textColor = .secondaryLabelColor
         showKeyCap(recording: false)
         refresh()
         switch keyPopup.indexOfSelectedItem {
@@ -274,14 +324,16 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         case 1:
             keyNote.stringValue = "Also set System Settings > Keyboard > \"Press 🌐 key to\" to Do Nothing. Some keyboards (many Keychron and Logitech) never send fn to macOS: use Caps Lock there."
         default:
-            let isCustom = !(owner.settings.hotkey.key == "fn" || (owner.settings.mapCapsLock && owner.settings.hotkey.key == "f13" && owner.settings.hotkey.modifiers.isEmpty))
-            keyNote.stringValue = isCustom
+            keyNote.stringValue = savedKeyRow == 2
                 ? "Saved: \(keyName) is your dictation key. Click Record shortcut to change it."
                     + (owner.settings.hotkey.key.hasPrefix("left_command") || owner.settings.hotkey.key.hasPrefix("left_control")
                         ? " \(keyName) is part of everyday shortcuts like ⌘C, so a right-hand key such as Right ⌥ works better." : "")
-                : "Click Record shortcut, then press a combination such as ⌥ Space or ⌃ ⇧ D, or one modifier key on its own such as Right ⌥. A key used on its own stops doing its normal job while LocalFlow runs."
+                    + (owner.settings.hotkey.key.isEmpty ? " Other shortcuts that start with \(keyName) still work." : "")
+                : "Click Record shortcut, then press \(Self.keyExamples). A key used on its own stops doing its normal job while LocalFlow runs."
         }
     }
+
+    private static let keyExamples = "a combination such as ⌥ Space, modifiers together such as ⌃⇧, or one modifier on its own such as Right ⌥"
 
     // MARK: actions
 
@@ -342,7 +394,8 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         if keyPopup.indexOfSelectedItem == 2 { recordShortcut() }
     }
 
-    private var pendingSoloModifier: CGKeyCode?
+    /// The modifiers being pressed while recording.
+    private var gesture = ModifierGesture()
 
     @objc private func recordShortcut() {
         if recordMonitor != nil {   // the button reads Cancel while recording
@@ -352,85 +405,92 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         }
         stopRecording()
         recordButton.title = "Cancel"
+        gesture = ModifierGesture()
         showKeyCap(recording: true)
-        keyNote.stringValue = "Press the keys now: a combination such as ⌥ Space, or one modifier key on its own such as Right ⌥. Escape cancels."
+        keyNote.textColor = .secondaryLabelColor
+        keyNote.stringValue = "Press the keys now: \(Self.keyExamples). Escape cancels."
         bringToFront()
         DebugLog.write("shortcut recorder: listening (app active=\(NSApp.isActive) window key=\(window.isKeyWindow))")
         recordMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            MainActor.assumeIsolated { self?.recorderSaw(event) }
-            return nil
+            let taken = MainActor.assumeIsolated {
+                guard let self, self.isRecordingShortcut else { return false }
+                self.recorderSaw(event)
+                return true
+            }
+            return taken ? nil : event
         }
         refresh()
     }
 
     private func recorderSaw(_ event: NSEvent) {
-        let flags = event.modifierFlags.intersection([.control, .option, .shift, .command])
-        DebugLog.write("shortcut recorder: \(event.type == .keyDown ? "keyDown" : "flagsChanged") code=\(event.keyCode) flags=\(flags.rawValue)")
-        if event.type == .keyDown {
-            pendingSoloModifier = nil
-            recorded(event)
-            return
-        }
-        // flagsChanged: a modifier went down or up. Any other key in between means a combination.
+        if event.type == .keyDown && event.isARepeat { return }   // a refused key still held down
         let code = CGKeyCode(event.keyCode)
-        if let pending = pendingSoloModifier, pending != code { pendingSoloModifier = nil }
-        guard let name = HotkeyDefinition.soloModifierName(for: code),
-              let (_, flag) = HotkeyDefinition.soloModifierKeys[name] else { return }
-        let isDown = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)).contains(flag)
-        if isDown {
-            pendingSoloModifier = flags.subtracting(NSEvent.ModifierFlags(rawValue: UInt(flag.rawValue))).isEmpty ? code : nil
-        } else if pendingSoloModifier == code {
-            pendingSoloModifier = nil
-            stopRecording()
-            let hotkey = HotkeySettings(key: name, modifiers: [])
-            owner.setDictationKey(hotkey, mapCapsLock: false)
-            DebugLog.write("shortcut recorder: saved \(name)")
-            updateKeyNote()
+        let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+        let modifiers = HotkeyDefinition.modifierNames(flags)
+        DebugLog.write("shortcut recorder: \(event.type == .keyDown ? "keyDown" : "flagsChanged") code=\(code) modifiers=\(modifiers)")
+        if event.type == .keyDown {
+            gesture.spoil()
+            recorded(code, modifiers)
+        } else if code == 57 {   // Caps Lock, when it is not the dictation key yet
+            save(HotkeySettings(key: "f13", modifiers: modifiers), mapCapsLock: true)
+        } else {
+            let wasSpoiled = gesture.isSpoiled
+            let letGo = gesture.modifierChanged(code, flags: flags, otherInput: HotkeyMonitor.keyPressCount())
+            showKeyCap(recording: true, held: HotkeyDefinition.symbols(gesture.held))
+            if letGo, let hotkey = HotkeyDefinition.settings(for: gesture) {
+                save(hotkey, mapCapsLock: false)
+            } else if letGo {
+                refuse("LocalFlow can't use those keys together.")
+            } else if gesture.isSpoiled && !wasSpoiled {
+                refuse("That one never reached LocalFlow: macOS keeps some shortcuts, such as ⌘ Space, for itself.")
+            }
         }
     }
 
-    private func recorded(_ event: NSEvent) {
-        stopRecording()
-        if event.keyCode == 53 { updateKeyNote(); return }   // Escape
-        guard let name = HotkeyDefinition.keyName(for: CGKeyCode(event.keyCode)) else {
-            DebugLog.write("shortcut recorder: key code \(event.keyCode) is not supported")
-            keyNote.stringValue = "LocalFlow can't use that key. Try a letter, number, Space, or F13 to F20 with ⌘ ⌥ ⌃ or ⇧, or one modifier key on its own. Click Record shortcut to try again."
-            return
-        }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        var modifiers: [String] = []
-        if flags.contains(.control) { modifiers.append("control") }
-        if flags.contains(.option) { modifiers.append("option") }
-        if flags.contains(.shift) { modifiers.append("shift") }
-        if flags.contains(.command) { modifiers.append("command") }
-        let hotkey = HotkeySettings(key: name, modifiers: modifiers)
-        do {
-            _ = try HotkeyDefinition(settings: hotkey)
-        } catch {
-            DebugLog.write("shortcut recorder: \(name) \(modifiers) rejected: \(error.localizedDescription)")
-            keyNote.stringValue = "Add ⌘, ⌥, ⌃ or ⇧ to that key, so normal typing still works. Click Record shortcut to try again."
-            return
-        }
-        // Caps Lock reaches LocalFlow as F13 while the Caps Lock mapping is on: that press means Caps Lock.
-        if name == "f13", modifiers.isEmpty, owner.settings.mapCapsLock {
-            keyPopup.selectItem(at: 0)
-            owner.setDictationKey(capsLock: true)
+    private func recorded(_ code: CGKeyCode, _ modifiers: [String]) {
+        if code == 53 {   // Escape
+            stopRecording()
             updateKeyNote()
             return
         }
-        owner.setDictationKey(hotkey, mapCapsLock: false)
-        DebugLog.write("shortcut recorder: saved \(name) \(modifiers)")
+        guard let name = HotkeyDefinition.keyName(for: code) else {
+            refuse("LocalFlow can't use that key. A letter, number, Space or arrow with ⌘ ⌥ ⌃ or ⇧ works.")
+            return
+        }
+        let hotkey = HotkeySettings(key: name, modifiers: modifiers)
+        guard (try? HotkeyDefinition(settings: hotkey)) != nil else {
+            refuse("Add ⌘, ⌥, ⌃ or ⇧ to that key, so normal typing still works.")
+            return
+        }
+        // Caps Lock reaches LocalFlow as F13 while the Caps Lock mapping is on: that press means Caps Lock,
+        // alone or with modifiers, and it only keeps arriving while the mapping stays on.
+        save(hotkey, mapCapsLock: name == "f13" && owner.settings.mapCapsLock)
+    }
+
+    private func save(_ hotkey: HotkeySettings, mapCapsLock: Bool) {
+        stopRecording()
+        owner.setDictationKey(hotkey, mapCapsLock: mapCapsLock)
+        DebugLog.write("shortcut recorder: saved \(hotkey.key) \(hotkey.modifiers)")
+        keyPopup.selectItem(at: savedKeyRow)
         updateKeyNote()
+    }
+
+    /// Says why that press cannot be the dictation key, and goes on listening: the next press counts.
+    private func refuse(_ reason: String) {
+        DebugLog.write("shortcut recorder: refused: \(reason)")
+        NSSound.beep()
+        keyNote.textColor = .systemRed
+        keyNote.stringValue = reason + " Press something else, or Escape to cancel."
     }
 
     private func stopRecording() {
         if let recordMonitor { NSEvent.removeMonitor(recordMonitor) }
         recordMonitor = nil
-        pendingSoloModifier = nil
         recordButton.title = "Record shortcut"
     }
 
     @objc private func done() {
+        if keyOnly { window.close(); return }
         if loginCheck.state == .on, SMAppService.mainApp.status != .enabled {
             try? SMAppService.mainApp.register()
         }

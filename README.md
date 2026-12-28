@@ -54,6 +54,7 @@ LocalFlow starts listening a few seconds after Accessibility is on. If you use f
 - **Tap** the key once to start, talk, then **tap again or press Enter** to stop. The Enter press is not sent to your app, so it never submits a half-written message.
 - **Hold** the key for push-to-talk: recording stops when you let go.
 - **Escape** cancels and throws the recording away.
+- **To change the key**, click the menu-bar icon and choose **Dictation Key**. Pick Caps Lock, fn, or **Custom shortcut** and press the keys you want: a combination such as ⌥ Space, modifiers together such as ⌃⇧, or one on its own such as Right ⌥. Other shortcuts that start with ⌃⇧ keep working.
 - A small pill shows while it is listening and while it is working.
 
 ## If it stops working
@@ -67,7 +68,7 @@ LocalFlow starts listening a few seconds after Accessibility is on. If you use f
 
 Settings live in `~/Library/Application Support/LocalFlow/settings.json`. After editing, choose **Reload Settings** from the menu-bar icon.
 
-- `hotkey`: `{"key": "fn", "modifiers": []}` by default. Keys `f13` to `f20` work alone; other keys need at least one modifier (`command`, `control`, `option`, `shift`), for example `{"key": "space", "modifiers": ["control", "option"]}`.
+- `hotkey`: `{"key": "fn", "modifiers": []}` by default. **Dictation Key** in the menu sets it for you. Keys `f13` to `f20` and one modifier such as `right_option` work alone; other keys need at least one modifier (`command`, `control`, `option`, `shift`), for example `{"key": "space", "modifiers": ["control", "option"]}`. For modifiers with no other key, leave `key` empty: `{"key": "", "modifiers": ["control", "shift"]}`.
 - `tapToToggle`: `true` (tap on, tap off). `false` uses hold-to-talk with double-tap for hands-free.
 - `skipCleanupWhenClean`: `true` skips the cleanup model for short dictation that is already clean, which saves about half a second.
 - `llm`: the cleanup model. Any OpenAI-compatible endpoint works; `.env` in the same folder overrides `baseURL` and `model` and holds an API key if one is needed. A hosted model formats better but sends your words off the Mac. To use the smaller local model, run `ollama pull qwen2.5:1.5b` and set `LLM_MODEL=qwen2.5:1.5b` in `.env`.

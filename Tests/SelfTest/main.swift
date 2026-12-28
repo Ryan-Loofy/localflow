@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import AVFoundation
 import Foundation
@@ -241,6 +242,142 @@ expect(HotkeyMonitor.escapeCancels(type: .keyDown, keyCode: 53, isRepeat: false,
 expect(!HotkeyMonitor.escapeCancels(type: .keyDown, keyCode: 53, isRepeat: false, busy: false), "Escape passes through when nothing is being dictated")
 expect(!HotkeyMonitor.escapeCancels(type: .keyDown, keyCode: 53, isRepeat: true, busy: true), "a held Escape cancels once, not on every repeat")
 expect(!HotkeyMonitor.escapeCancels(type: .keyDown, keyCode: 36, isRepeat: false, busy: true), "only Escape cancels")
+
+/// Hands the monitor one press of Option+Space, as its tap would. True when the press goes on to the app in front.
+func optionSpacePassesThrough(_ monitor: HotkeyMonitor, isRepeat: Bool = false) -> Bool {
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: true)!
+    event.flags = .maskAlternate
+    event.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
+    return monitor.handle(type: .keyDown, event: event) != nil
+}
+var dictationsStarted = 0
+let keyMonitor = HotkeyMonitor(onDown: { _ in dictationsStarted += 1 }, onUp: { _ in })
+keyMonitor.definition = try? HotkeyDefinition(settings: HotkeySettings(key: "space", modifiers: ["option"]))
+keyMonitor.isPaused = { true }
+expect(optionSpacePassesThrough(keyMonitor) && dictationsStarted == 0, "while a new shortcut is recorded, the current key reaches the recorder and starts nothing")
+keyMonitor.isPaused = { false }
+expect(!optionSpacePassesThrough(keyMonitor, isRepeat: true) && dictationsStarted == 0, "a shortcut still held from recording it starts nothing")
+expect(!optionSpacePassesThrough(keyMonitor) && dictationsStarted == 1, "a fresh press of the dictation key starts a dictation and is swallowed")
+expect(!optionSpacePassesThrough(keyMonitor, isRepeat: true) && dictationsStarted == 1, "holding the dictation key starts one dictation, not one per repeat")
+
+// Modifiers with no other key, such as ⌃⇧. Key codes: 55 ⌘, 56 ⇧, 58 ⌥, 59 ⌃ (left), 54 ⌘ (right), 63 fn.
+let control: CGEventFlags = .maskControl, shift: CGEventFlags = .maskShift, command: CGEventFlags = .maskCommand, option: CGEventFlags = .maskAlternate
+let controlShift = HotkeySettings(key: "", modifiers: ["control", "shift"])
+
+/// What the recorder makes of a run of modifier presses: the key it saves, or nil when it saves nothing.
+func recordedKey(_ presses: [(CGKeyCode, CGEventFlags)], otherInput: [UInt32] = []) -> HotkeySettings? {
+    var gesture = ModifierGesture()
+    for (index, press) in presses.enumerated() {
+        if gesture.modifierChanged(press.0, flags: press.1, otherInput: index < otherInput.count ? otherInput[index] : otherInput.last ?? 0) {
+            return HotkeyDefinition.settings(for: gesture)
+        }
+    }
+    return nil
+}
+expect(recordedKey([(55, command), (56, [command, shift]), (56, command), (55, [])]) == HotkeySettings(key: "", modifiers: ["shift", "command"]), "⌘ and ⇧ pressed together record on the first try")
+expect(recordedKey([(58, option), (56, [option, shift]), (58, shift), (56, [])]) == HotkeySettings(key: "", modifiers: ["option", "shift"]), "it does not matter which modifier is let go first")
+expect(recordedKey([(61, option), (61, [])]) == HotkeySettings(key: "right_option"), "one modifier on its own still records as that key")
+expect(recordedKey([(63, .maskSecondaryFn), (63, [])]) == HotkeySettings(key: "fn"), "fn on its own records as fn")
+expect(recordedKey([(63, .maskSecondaryFn), (59, [.maskSecondaryFn, control]), (59, .maskSecondaryFn), (63, [])]) == nil, "fn with another modifier is not a dictation key")
+expect(recordedKey([(55, command), (54, command), (54, command), (55, [])]) == nil, "the left and right key of one modifier are not a dictation key")
+expect(recordedKey([(55, command), (56, [command, shift]), (56, command), (55, [])], otherInput: [7, 7, 8, 8]) == nil, "⇧⌘4 taken by macOS does not record as ⇧⌘")
+expect(recordedKey([(55, command), (59, control), (56, [control, shift]), (56, control), (59, [])], otherInput: [7, 9, 9, 9, 9]) == controlShift, "a modifier let go in another app does not spoil the next press")
+
+expect(HotkeyDefinition.displayName(controlShift, capsLock: false) == "⌃⇧", "modifiers with no key read as ⌃⇧")
+expect(HotkeyDefinition.displayName(HotkeySettings(key: "", modifiers: ["Shift", "cmd"]), capsLock: false) == "⇧⌘", "modifier names from a hand-written settings file read the same")
+do {
+    _ = try HotkeyDefinition(settings: HotkeySettings(key: "", modifiers: ["shift"]))
+    expect(false, "one modifier with no key is refused")
+} catch HotkeyError.twoModifiersRequired {
+    expect(true, "one modifier with no key is refused")
+} catch {
+    expect(false, "one modifier with no key is refused, but as: \(error.localizedDescription)")
+}
+
+/// A monitor whose dictation key is ⌃⇧, with a stand-in for the Mac-wide count of keys and clicks.
+final class ModifierRig {
+    var log = "", passedThrough = true, clicks: UInt32 = 0, capturing = false, transcribing = false
+    private(set) lazy var monitor: HotkeyMonitor = {
+        let monitor = HotkeyMonitor(onDown: { [unowned self] _ in log += "down " }, onUp: { [unowned self] _ in log += "up " })
+        monitor.definition = try? HotkeyDefinition(settings: controlShift)
+        monitor.onCancel = { [unowned self] in log += "cancel " }
+        monitor.isCapturing = { [unowned self] in capturing }
+        monitor.isBusy = { [unowned self] in capturing || transcribing }
+        monitor.otherInput = { [unowned self] in clicks }
+        return monitor
+    }()
+    func send(_ type: CGEventType, _ code: CGKeyCode, _ flags: CGEventFlags) {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: type != .keyUp)!
+        event.type = type
+        event.flags = flags
+        if monitor.handle(type: type, event: event) == nil { passedThrough = false }
+    }
+    /// A volume or brightness key (subtype 8), or another system event.
+    func sendSystem(subtype: Int16) {
+        let event = NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                       context: nil, subtype: subtype, data1: 0, data2: 0)!.cgEvent!
+        if monitor.handle(type: event.type, event: event) == nil { passedThrough = false }
+    }
+    func press() { send(.flagsChanged, 59, control); send(.flagsChanged, 56, [control, shift]) }
+    func letGo() { send(.flagsChanged, 56, control); send(.flagsChanged, 59, []) }
+    func wait(_ seconds: TimeInterval) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
+}
+let held = HotkeyMonitor.holdDelay + 0.1
+
+var rig = ModifierRig()
+rig.press()
+expect(rig.log.isEmpty, "⌃⇧ going down starts nothing yet: it may be the start of ⌃⇧ Tab")
+rig.letGo()
+expect(rig.log == "down up " && rig.passedThrough, "⌃⇧ let go is one tap, and the app in front still sees the keys")
+rig.press(); rig.letGo()
+expect(rig.log == "down up down up ", "a second ⌃⇧ is a second tap")
+
+rig = ModifierRig()
+rig.press(); rig.send(.keyDown, 48, [control, shift]); rig.send(.keyUp, 48, [control, shift]); rig.letGo()
+expect(rig.log.isEmpty && rig.passedThrough, "⌃⇧ Tab is not a tap of ⌃⇧, and reaches the app")
+rig.press(); rig.clicks += 1; rig.letGo()
+expect(rig.log.isEmpty, "a ⌃⇧ click is not a tap of ⌃⇧")
+rig.press(); rig.send(.flagsChanged, 58, [control, shift, option]); rig.send(.flagsChanged, 58, [control, shift]); rig.letGo()
+expect(rig.log.isEmpty, "⌃⌥⇧ is not a tap of ⌃⇧")
+rig.press(); rig.letGo()
+expect(rig.log == "down up ", "a clean ⌃⇧ right after those still counts")
+
+rig = ModifierRig()
+rig.press(); rig.wait(held)
+expect(rig.log == "down ", "holding ⌃⇧ starts push-to-talk")
+rig.letGo()
+expect(rig.log == "down up ", "letting go ends push-to-talk once, with no extra tap")
+
+rig = ModifierRig()
+rig.press(); rig.wait(held); rig.send(.keyDown, 48, [control, shift]); rig.letGo()
+expect(rig.log == "down cancel ", "a slow ⌃⇧ Tab drops the recording it started")
+rig = ModifierRig()
+rig.press(); rig.wait(held); rig.send(.flagsChanged, 58, [control, shift, option]); rig.send(.flagsChanged, 58, [control, shift]); rig.letGo()
+expect(rig.log == "down cancel ", "a slow ⌃⌥⇧ drops the recording it started")
+rig = ModifierRig()
+rig.press(); rig.wait(held + HotkeyMonitor.shortcutWindow); rig.send(.keyDown, 48, [control, shift]); rig.clicks += 1; rig.letGo()
+expect(rig.log == "down up ", "a key hit by accident later in push-to-talk does not lose the dictation")
+
+rig = ModifierRig()
+rig.capturing = true
+rig.press(); rig.wait(held)
+expect(rig.log.isEmpty, "while dictating, holding ⌃⇧ does not end the dictation, so a slow ⌃⇧ Tab cannot")
+rig.letGo()
+expect(rig.log == "down up ", "while dictating, letting go of ⌃⇧ ends it")
+
+rig = ModifierRig()
+rig.transcribing = true
+rig.press(); rig.wait(held); rig.send(.keyDown, 21, [control, shift]); rig.letGo()
+expect(rig.log.isEmpty, "a slow ⌃⇧4 while the last dictation is transcribed does not cancel it")
+rig = ModifierRig()
+rig.press(); rig.sendSystem(subtype: 8); rig.letGo()
+expect(rig.log.isEmpty && rig.passedThrough, "⌃⇧ with a volume key is not a tap of ⌃⇧, and the volume still changes")
+rig.press(); rig.sendSystem(subtype: 7); rig.letGo()
+expect(rig.log == "down up ", "other system events do not spoil a tap")
+
+rig = ModifierRig()
+rig.press(); rig.monitor.isPaused = { true }; rig.send(.flagsChanged, 56, control); rig.monitor.isPaused = { false }; rig.wait(held); rig.send(.flagsChanged, 59, [])
+expect(rig.log.isEmpty, "a press handed over to the recorder starts nothing")
 
 do {
     let silent = try WhisperTranscriber.serverTranscript(statusCode: 200, body: Data())

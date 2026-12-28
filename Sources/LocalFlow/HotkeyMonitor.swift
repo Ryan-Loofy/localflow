@@ -6,6 +6,7 @@ enum HotkeyError: LocalizedError {
     case unsupportedKey(String)
     case unsupportedModifier(String)
     case modifierRequired
+    case twoModifiersRequired
     case eventTapUnavailable
 
     var errorDescription: String? {
@@ -16,6 +17,8 @@ enum HotkeyError: LocalizedError {
             return "Unsupported hotkey modifier \"\(modifier)\"."
         case .modifierRequired:
             return "Non-fn hotkeys require at least one modifier so normal typing is not swallowed."
+        case .twoModifiersRequired:
+            return "A hotkey without a key needs at least two modifiers."
         case .eventTapUnavailable:
             return "The global hotkey could not start. Grant LocalFlow Accessibility permission, then reload settings."
         }
@@ -27,6 +30,8 @@ struct HotkeyDefinition {
     let requiredFlags: CGEventFlags
     /// For a key that is itself a modifier (fn, Right ⌥...): the flag it sets while held.
     let soloFlag: CGEventFlags?
+    /// Modifiers pressed together with no other key, such as ⌃⇧: `requiredFlags` says which, and there is no key code.
+    let isModifiersOnly: Bool
     var isFunctionKey: Bool { keyCode == 63 && soloFlag != nil }
 
     /// Modifier keys that work as a dictation key on their own, by name: key code and flag.
@@ -37,8 +42,14 @@ struct HotkeyDefinition {
         "right_shift": (60, .maskShift), "left_shift": (56, .maskShift),
     ]
 
+    /// Settings name, symbol and flag of each modifier, in the order macOS writes them.
+    private static let modifiers: [(name: String, symbol: String, flag: CGEventFlags)] = [
+        ("control", "⌃", .maskControl), ("option", "⌥", .maskAlternate), ("shift", "⇧", .maskShift), ("command", "⌘", .maskCommand),
+    ]
+
     init(settings: HotkeySettings) throws {
         let normalizedKey = settings.key.lowercased()
+        isModifiersOnly = normalizedKey.isEmpty
         if normalizedKey == "fn" || normalizedKey == "function" {
             keyCode = 63
             requiredFlags = []
@@ -51,19 +62,17 @@ struct HotkeyDefinition {
             soloFlag = flag
             return
         }
+        let flags = try Self.flags(settings.modifiers)
+        if normalizedKey.isEmpty {
+            guard Self.modifierNames(flags).count > 1 else { throw HotkeyError.twoModifiersRequired }
+            keyCode = .max
+            requiredFlags = flags
+            soloFlag = nil
+            return
+        }
 
         guard let code = Self.keyCodes[normalizedKey] else {
             throw HotkeyError.unsupportedKey(settings.key)
-        }
-        var flags: CGEventFlags = []
-        for rawModifier in settings.modifiers {
-            switch rawModifier.lowercased() {
-            case "command", "cmd": flags.insert(.maskCommand)
-            case "control", "ctrl": flags.insert(.maskControl)
-            case "option", "alt": flags.insert(.maskAlternate)
-            case "shift": flags.insert(.maskShift)
-            default: throw HotkeyError.unsupportedModifier(rawModifier)
-            }
         }
         guard !flags.isEmpty || Self.standaloneKeys.contains(normalizedKey) else {
             throw HotkeyError.modifierRequired
@@ -71,6 +80,20 @@ struct HotkeyDefinition {
         keyCode = code
         requiredFlags = flags
         soloFlag = nil
+    }
+
+    private static func flags(_ names: [String]) throws -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for name in names {
+            switch name.lowercased() {
+            case "command", "cmd": flags.insert(.maskCommand)
+            case "control", "ctrl": flags.insert(.maskControl)
+            case "option", "alt": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            default: throw HotkeyError.unsupportedModifier(name)
+            }
+        }
+        return flags
     }
 
     func matchesKeyDown(type: CGEventType, event: CGEvent) -> Bool {
@@ -128,6 +151,20 @@ extension HotkeyDefinition {
         soloModifierKeys.first { $0.value.0 == code }?.key
     }
 
+    /// The settings names of the modifiers in some flags, and how they read in the UI, such as "⌃⇧".
+    static func modifierNames(_ flags: CGEventFlags) -> [String] { modifiers.filter { flags.contains($0.flag) }.map(\.name) }
+    static func symbols(_ flags: CGEventFlags) -> String { modifiers.filter { flags.contains($0.flag) }.map(\.symbol).joined() }
+
+    /// The dictation key for modifiers pressed and let go with nothing else: one on its own, or several together.
+    /// Nil for what cannot be one: fn together with another modifier, or the left and right key of the same one.
+    static func settings(for gesture: ModifierGesture) -> HotkeySettings? {
+        if gesture.codes.count == 1, let code = gesture.codes.first {
+            return code == 63 ? HotkeySettings(key: "fn") : soloModifierName(for: code).map { HotkeySettings(key: $0) }
+        }
+        let names = modifierNames(gesture.flags)
+        return names.count > 1 && !gesture.flags.contains(.maskSecondaryFn) ? HotkeySettings(key: "", modifiers: names) : nil
+    }
+
     /// How a shortcut reads in the UI, such as "⌥ Space" or "Caps Lock".
     static func displayName(_ settings: HotkeySettings, capsLock: Bool) -> String {
         if capsLock && settings.key == "f13" && settings.modifiers.isEmpty { return "Caps Lock" }
@@ -137,17 +174,52 @@ extension HotkeyDefinition {
             "right_control": "Right ⌃", "left_control": "Left ⌃", "right_shift": "Right ⇧", "left_shift": "Left ⇧",
         ]
         if let name = solo[settings.key], settings.modifiers.isEmpty { return name }
-        let order: [(String, String)] = [("control", "⌃"), ("option", "⌥"), ("shift", "⇧"), ("command", "⌘")]
-        let mods = order.filter { settings.modifiers.contains($0.0) }.map(\.1).joined()
+        let mods = symbols((try? flags(settings.modifiers)) ?? [])
+        if settings.key.isEmpty { return mods }
         let key = capsLock && settings.key == "f13" ? "Caps Lock" : (settings.key.count == 1 ? settings.key.uppercased() : settings.key.capitalized)
         return mods.isEmpty ? key : "\(mods) \(key)"
     }
 }
 
+/// Modifiers pressed and let go with nothing else in between: ⌃⇧ together, or Right ⌥ on its own. The shortcut
+/// recorder and the dictation key both read presses through this, so a shortcut that records also works.
+struct ModifierGesture {
+    /// Down right now.
+    private(set) var held: CGEventFlags = []
+    /// Down at any point since the first one went down, and the keys that did it.
+    private(set) var flags: CGEventFlags = []
+    private(set) var codes: Set<CGKeyCode> = []
+    /// True once a key or a click made the modifiers part of something else, such as ⇧⌘4 or a ⇧-click.
+    private(set) var isSpoiled = false
+    private var otherInput: UInt32 = 0
+
+    /// Takes one modifier key going down or up. True when that let go of the last one and nothing else was pressed.
+    /// `otherInput` is a running count of what else was pressed, such as `HotkeyMonitor.otherInputCount()`.
+    mutating func modifierChanged(_ code: CGKeyCode, flags now: CGEventFlags, otherInput count: UInt32) -> Bool {
+        let now = now.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn])
+        let own: CGEventFlags? = code == 63 ? .maskSecondaryFn : HotkeyDefinition.soloModifierKeys.values.first { $0.0 == code }?.1
+        // The only one down is the first of a new press, even if the end of the last press was never seen
+        // (⌘ Tab to another app lets go of ⌘ there).
+        if held.isEmpty || now == own {
+            self = ModifierGesture()
+            otherInput = count
+        }
+        held = now
+        flags.formUnion(now)
+        codes.insert(code)
+        noticeOtherInput(count)
+        return held.isEmpty && !flags.isEmpty && !isSpoiled
+    }
+
+    mutating func noticeOtherInput(_ count: UInt32) { if count != otherInput { isSpoiled = true } }
+    mutating func spoil() { isSpoiled = true }
+}
+
 final class HotkeyMonitor {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var definition: HotkeyDefinition?
+    /// Not private, like `handle`, so the self-tests can feed events in without a tap.
+    var definition: HotkeyDefinition?
     private var keyIsDown = false
     private var otherKeyEvents = 0
     private let onDown: (TimeInterval) -> Void
@@ -161,8 +233,39 @@ final class HotkeyMonitor {
     /// tap, which needs only Accessibility: the NSEvent monitor it replaced needed Input Monitoring, which
     /// LocalFlow stopped requesting in 0.2.2, so Escape had silently stopped working.
     var isBusy: () -> Bool = { false }
-    var onEscape: () -> Void = {}
+    /// Escape, or modifiers held for push-to-talk that turned out to begin a shortcut.
+    var onCancel: () -> Void = {}
     private var swallowEscapeKeyUp = false
+    /// While a new dictation key is being recorded, every key goes to the recorder, the current
+    /// dictation key included: taking it here started a dictation instead.
+    var isPaused: () -> Bool = { false }
+
+    /// A dictation key made of modifiers only, such as ⌃⇧, is also how other shortcuts begin (⌃⇧ Tab). So its presses
+    /// always reach the app in front too, and it counts only when nothing else is pressed: as a tap when it is let go,
+    /// or as push-to-talk once it has been held for `holdDelay`.
+    private var gesture = ModifierGesture()
+    private var holdTimer: DispatchWorkItem?
+    /// When holding the modifiers started push-to-talk.
+    private var holdingSince: TimeInterval?
+    static let holdDelay: TimeInterval = 0.35
+    /// A key or click this soon after push-to-talk started means the modifiers were for a shortcut, so that
+    /// recording is dropped. Later than this it is a slip, and the dictation is kept.
+    static let shortcutWindow: TimeInterval = 1
+    var otherInput: () -> UInt32 = HotkeyMonitor.otherInputCount
+
+    /// How many keys have been pressed on this Mac, modifiers not counted. Two readings that differ mean a key was
+    /// pressed in between, also when LocalFlow never sees it because macOS keeps that shortcut for itself.
+    static func keyPressCount() -> UInt32 { CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown) }
+
+    /// The same for keys, clicks and drags together.
+    static func otherInputCount() -> UInt32 {
+        [CGEventType.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseDragged].reduce(keyPressCount()) {
+            $0 &+ CGEventSource.counterForEventType(.hidSystemState, eventType: $1)
+        }
+    }
+
+    /// Volume and brightness keys arrive as this event type and never as key presses.
+    static let systemDefined = UInt32(NSEvent.EventType.systemDefined.rawValue)
 
     static let escapeKeyCode: Int64 = 53
 
@@ -207,10 +310,12 @@ final class HotkeyMonitor {
 
     func start(settings: HotkeySettings) throws {
         stop()
-        definition = try HotkeyDefinition(settings: settings)
-        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let definition = try HotkeyDefinition(settings: settings)
+        self.definition = definition
+        var mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
             | CGEventMask(1 << CGEventType.keyUp.rawValue)
             | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+        if definition.isModifiersOnly { mask |= CGEventMask(1 << Self.systemDefined) }
         let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(context).takeUnretainedValue()
@@ -224,12 +329,12 @@ final class HotkeyMonitor {
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            definition = nil
+            self.definition = nil
             throw HotkeyError.eventTapUnavailable
         }
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
-            definition = nil
+            self.definition = nil
             throw HotkeyError.eventTapUnavailable
         }
         DebugLog.write("hotkey tap started key=\(settings.key) modifiers=\(settings.modifiers) trusted=\(AXIsProcessTrusted())")
@@ -241,6 +346,7 @@ final class HotkeyMonitor {
 
     func stop() {
         keyIsDown = false
+        forgetModifiers()
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
@@ -250,20 +356,32 @@ final class HotkeyMonitor {
         definition = nil
     }
 
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             DebugLog.write("hotkey tap disabled by system (type=\(type.rawValue)); re-enabling")
             if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
         guard let definition else { return Unmanaged.passUnretained(event) }
+        if isPaused() {
+            keyIsDown = false
+            forgetModifiers()
+            return Unmanaged.passUnretained(event)
+        }
+        if type.rawValue == Self.systemDefined {
+            // ⌥⇧ with a volume key is a shortcut, not a tap of ⌥⇧. Subtype 8 is a media key.
+            if definition.isModifiersOnly, NSEvent(cgEvent: event)?.subtype.rawValue == 8 {
+                handleModifiersOnly(definition.requiredFlags, type: .keyDown, event: event)
+            }
+            return Unmanaged.passUnretained(event)
+        }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
+        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         if code == Self.escapeKeyCode {
-            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             if Self.escapeCancels(type: type, keyCode: code, isRepeat: isRepeat, busy: isBusy()) {
                 swallowEscapeKeyUp = true
                 DebugLog.write("escape pressed during dictation; cancelling")
-                onEscape()
+                onCancel()
                 return nil
             }
             if type == .keyUp && swallowEscapeKeyUp {
@@ -290,8 +408,13 @@ final class HotkeyMonitor {
             otherKeyEvents = 0
         }
 
+        if definition.isModifiersOnly {
+            handleModifiersOnly(definition.requiredFlags, type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
         if definition.matchesKeyDown(type: type, event: event) {
-            if !keyIsDown {
+            // A shortcut still held down from recording it arrives here as a repeat: that is not a new press.
+            if !keyIsDown && !isRepeat {
                 keyIsDown = true
                 onDown(Self.pressTime(of: event))
             }
@@ -303,5 +426,60 @@ final class HotkeyMonitor {
             return nil
         }
         return Unmanaged.passUnretained(event)
+    }
+
+    private func handleModifiersOnly(_ wanted: CGEventFlags, type: CGEventType, event: CGEvent) {
+        let now = Self.pressTime(of: event)
+        var letGo = false
+        switch type {
+        case .flagsChanged:
+            let code = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+            letGo = gesture.modifierChanged(code, flags: event.flags, otherInput: otherInput())
+        case .keyDown: gesture.spoil()
+        default: return
+        }
+        holdTimer?.cancel()
+
+        if let since = holdingSince {
+            let isShortcut = gesture.isSpoiled || gesture.flags != wanted
+            if isShortcut && now - since < Self.shortcutWindow {
+                DebugLog.write("hotkey was the start of another shortcut; cancelling")
+                holdingSince = nil
+                onCancel()
+            } else if gesture.held != wanted {
+                forgetModifiers()   // letting go of the rest is not a tap
+                onUp(now)
+            }
+            return
+        }
+        guard gesture.flags == wanted else { return }
+        if letGo {
+            onDown(now)
+            onUp(now)
+        } else if type == .flagsChanged && gesture.held.isEmpty {
+            DebugLog.write("hotkey ignored: a key or click came with it")
+        } else if gesture.held == wanted && !gesture.isSpoiled && !isBusy() {
+            // While a dictation records or is transcribed, holding does nothing: ⇧⌘4 pressed slowly must not end or lose it.
+            startHoldTimer()
+        }
+    }
+
+    private func startHoldTimer() {
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.gesture.noticeOtherInput(self.otherInput())
+            guard !self.gesture.isSpoiled, !self.isBusy() else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.holdingSince = now
+            self.onDown(now)
+        }
+        holdTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdDelay, execute: timer)
+    }
+
+    private func forgetModifiers() {
+        holdTimer?.cancel()
+        holdingSince = nil
+        gesture = ModifierGesture()
     }
 }

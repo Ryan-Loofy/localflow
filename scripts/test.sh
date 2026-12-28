@@ -19,4 +19,6 @@ xcrun swiftc \
   "$PROJECT_DIR/Tests/SelfTest/main.swift" \
   -o "$OUTPUT_DIR/localflow-self-test"
 
-"$OUTPUT_DIR/localflow-self-test"
+# A home of its own, so what the tests log does not land in the real LocalFlow log.
+mkdir -p "$OUTPUT_DIR/home"
+CFFIXED_USER_HOME="$OUTPUT_DIR/home" "$OUTPUT_DIR/localflow-self-test"

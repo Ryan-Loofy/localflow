@@ -59,7 +59,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Opening LocalFlow again while it runs (Finder, Spotlight, Launchpad) shows its window,
     /// instead of doing nothing visible.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        controller?.showSetup(nil)
+        controller?.reopen()
         return false
     }
 
